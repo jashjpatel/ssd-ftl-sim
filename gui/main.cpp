@@ -5,6 +5,7 @@
 #include <cstdio>
 #include <cstdlib>
 #include <string>
+#include <vector>
 
 #define GL_SILENCE_DEPRECATION  // macOS: OpenGL still works, just marked deprecated
 #include <GLFW/glfw3.h>
@@ -128,10 +129,17 @@ int main(int argc, char** argv) {
     // Optional flags:
     //   --scenarios N          open on test case N (0 = TC1)
     //   --exit-after-frames N  quit after N frames (for screenshots / CI)
-    int exitAfterFrames = -1, startScenario = 0;
+    //   --steps K              run the first K steps of that test case
+    //   --screenshot FILE.ppm  save the last frame before exiting (use with --exit-after-frames)
+    //   --size WxH             window size (default 1400x850)
+    int exitAfterFrames = -1, startScenario = 0, startSteps = 0, winW = 1400, winH = 850;
+    const char* screenshot = nullptr;
     for (int i = 1; i + 1 < argc; ++i) {
         if (std::string(argv[i]) == "--scenarios") startScenario = std::atoi(argv[i + 1]);
         if (std::string(argv[i]) == "--exit-after-frames") exitAfterFrames = std::atoi(argv[i + 1]);
+        if (std::string(argv[i]) == "--steps") startSteps = std::atoi(argv[i + 1]);
+        if (std::string(argv[i]) == "--screenshot") screenshot = argv[i + 1];
+        if (std::string(argv[i]) == "--size") std::sscanf(argv[i + 1], "%dx%d", &winW, &winH);
     }
 
     glfwSetErrorCallback(glfwErrorCallback);
@@ -150,7 +158,7 @@ int main(int argc, char** argv) {
     glfwWindowHint(GLFW_CONTEXT_VERSION_MINOR, 0);
 #endif
 
-    GLFWwindow* window = glfwCreateWindow(1400, 850, "NAND FTL Simulator: test cases", nullptr, nullptr);
+    GLFWwindow* window = glfwCreateWindow(winW, winH, "NAND FTL Simulator: test cases", nullptr, nullptr);
     if (!window) { std::fprintf(stderr, "[ftl_gui] window creation failed\n"); glfwTerminate(); return 1; }
     glfwMakeContextCurrent(window);
     glfwShowWindow(window);
@@ -168,6 +176,7 @@ int main(int argc, char** argv) {
 
     scn::Runner runner;
     runner.select(std::clamp(startScenario, 0, int(runner.scenarios.size()) - 1));
+    if (startSteps > 0) runner.runTo(startSteps);
 
     int frame = 0;
     while (!glfwWindowShouldClose(window)) {
@@ -186,6 +195,16 @@ int main(int argc, char** argv) {
         glClearColor(THEME_BG.x, THEME_BG.y, THEME_BG.z, 1.0f);
         glClear(GL_COLOR_BUFFER_BIT);
         ImGui_ImplOpenGL3_RenderDrawData(ImGui::GetDrawData());
+        if (screenshot && exitAfterFrames > 0 && frame + 1 >= exitAfterFrames) {   // save this frame as a PPM image
+            std::vector<unsigned char> px(size_t(w) * size_t(h) * 3);
+            glPixelStorei(GL_PACK_ALIGNMENT, 1);
+            glReadPixels(0, 0, w, h, GL_RGB, GL_UNSIGNED_BYTE, px.data());
+            if (FILE* f = std::fopen(screenshot, "wb")) {
+                std::fprintf(f, "P6\n%d %d\n255\n", w, h);
+                for (int y = h - 1; y >= 0; --y) std::fwrite(px.data() + size_t(y) * size_t(w) * 3, 1, size_t(w) * 3, f);
+                std::fclose(f);
+            }
+        }
         glfwSwapBuffers(window);
 
         if (exitAfterFrames > 0 && ++frame >= exitAfterFrames) break;

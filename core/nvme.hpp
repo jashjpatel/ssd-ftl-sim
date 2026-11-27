@@ -38,6 +38,7 @@ public:
     explicit NvmeController(Ftl& ftl) : ftl_(ftl) {}
 
     void   submit(const NvmeCommand& cmd) { sq_.push_back(cmd); }   // host writes an SQ entry
+    NvmeCompletion execute(const NvmeCommand& cmd);                  // validate + run one command now (Step 4 reuses this)
     size_t process(size_t maxCommands);                            // "doorbell": device runs up to N commands
     bool   popCompletion(NvmeCompletion& out);                     // host reaps one CQ entry
 

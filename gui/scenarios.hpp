@@ -10,6 +10,8 @@
 #include "imgui.h"
 #include "ftl.hpp"
 #include "nvme.hpp"
+#include "implot.h"
+#include "workload.hpp"
 
 namespace scn {
 
@@ -23,13 +25,18 @@ struct Step {
     const char* title;       // short label
     const char* explain;     // plain-English description of what happens
 };
-enum class Drive { Tiny, Slc };
+enum class Drive { Tiny, Slc, Geo, Iu };
+struct Runner;
 struct Scenario {
     const char* name;
     const char* summary;
     Drive drive;
     std::vector<Step> steps;
+    void (*extra)(Runner&) = nullptr;   // Steps 1-3: extra panel (charts, timing); a scenario with no steps shows only this
 };
+static void drawDieTiming(Runner& r);
+static void drawQueueDepth(Runner& r);
+static void drawIuTradeoff(Runner& r);
 
 static Cmd W(uint64_t slba, uint16_t nlb = 0) { return {NvmeOpcode::Write, slba, nlb}; }
 static Cmd R(uint64_t slba, uint16_t nlb = 0) { return {NvmeOpcode::Read, slba, nlb}; }
@@ -167,6 +174,47 @@ static std::vector<Scenario> buildScenarios() {
          "The controller doesn't support this opcode, so it returns status 0x01 (Invalid Command Opcode) and does nothing."},
     }});
 
+    // ---- Step 1-3 upgrades ----
+    v.push_back({"Step 1  Dies + striping", "Writes spread over 4 dies on 2 channels, working in parallel.", Drive::Geo, {
+        {{W(0, 3)}, 0, "Write LBAs 0-3 (one command)",
+         "The FTL stripes host writes round-robin over the dies: LBA 0 -> die 0, LBA 1 -> die 1, LBA 2 -> die 2, LBA 3 -> die 3. "
+         "Each die opens its OWN active block, because a die can only program its own blocks. Dies 0 and 2 share channel 0, dies 1 and 3 "
+         "share channel 1. All four dies program at the same time, so the drive needs about one program time (2.5 ms), not four "
+         "(see the busy-time bars below)."},
+        {{W(4, 11)}, 0, "Write LBAs 4-11",
+         "Eight more writes, two per die. Every die's block now holds three LBAs. The work stays perfectly balanced: each die has been "
+         "busy for the same time, so the speedup is 4x."},
+        {{W(0, 3)}, 0, "Overwrite LBAs 0-3",
+         "Out-of-place updates, still striped. The new copies fill the last page of each die's first block; the old copies become invalid (x)."},
+        {{W(0, 11), W(0, 11), W(0, 11)}, 0, "Keep overwriting: 36 more writes",
+         "Each die fills its blocks and runs GARBAGE COLLECTION ON ITS OWN: it picks a victim on its own die and erases it (erase counts "
+         "e1 on every die). Here the victims hold only old copies (x), so there is nothing to copy; when a victim still has valid pages, "
+         "GC copies them inside the chip (copyback, no channel needed), so data never moves between dies. While one die runs GC, "
+         "the others keep serving host writes."},
+    }, drawDieTiming});
+
+    v.push_back({"Step 2  Queue depth + tail latency", "Why IOPS needs queue depth, and why GC makes rare writes very slow.", Drive::Geo, {}, drawQueueDepth});
+
+    v.push_back({"Step 3  16 KB IU (read-modify-write)", "Map 4 LBAs per entry: a 4x smaller map, but small writes cost more.", Drive::Iu, {
+        {{W(0, 3)}, 0, "Write 16 KB: LBAs 0-3 (a whole IU)",
+         "This drive maps in 16 KB indirection units (IUs): 4 LBAs share ONE map entry and ONE page. One command covers all of IU 0, "
+         "so the FTL writes a single page (PPN 0) and the map gets one entry: IU 0 -> PPN 0. 4 LBAs from the host, 1 NAND page, no reads."},
+        {{W(1)}, 0, "Write 4 KB: only LBA 1  (read-modify-write)",
+         "LBA 1 belongs to IU 0, which already holds data, and a page must hold the WHOLE IU. So the FTL first READS the old page "
+         "(RMW reads = 1), swaps in the new LBA 1, and writes all 16 KB to a new page. The old page becomes invalid. 4 KB of new data "
+         "cost a read plus a 16 KB write, and the command is slower by the read time."},
+        {{W(4, 7)}, 0, "Write 32 KB: LBAs 4-11",
+         "The controller splits the command at IU boundaries: LBAs 4-7 and 8-11 are two whole IUs, so nothing needs to be read. "
+         "8 LBAs -> 2 pages: the ideal case for big IUs."},
+        {{W(2, 3)}, 0, "Write 16 KB, misaligned: LBAs 2-5",
+         "Same size as step 1, but it starts in the middle of an IU. It splits into LBAs 2-3 (half of IU 0) and 4-5 (half of IU 1). "
+         "Both IUs hold data, so both halves need a read-modify-write: 2 reads and 2 pages for 16 KB of data. Alignment matters."},
+        {{T(4, 7)}, 0, "TRIM LBAs 4-11",
+         "IUs 1 and 2 are completely covered, so both are unmapped and their pages become invalid."},
+        {{T(0, 1)}, 0, "TRIM LBAs 0-1 (half an IU)",
+         "Only half of IU 0 is trimmed. LBAs 2-3 still hold data, so the IU stays mapped and nothing changes. A partly trimmed IU can't be dropped."},
+    }, drawIuTradeoff});
+
     return v;
 }
 
@@ -191,7 +239,10 @@ struct Runner {
     static Config driveConfig(Drive d) {
         Config c;
         if (d == Drive::Tiny) { c.blocks = 4; c.pagesPerBlock = 4; c.opRatio = 0.5; c.slcBlocks = 0; }
-        else { c.blocks = 8; c.pagesPerBlock = 8; c.opRatio = 0.25; c.slcBlocks = 2; c.timing = {80, 2500, 3000}; c.slcTiming = {20, 150, 3000}; }
+        else if (d == Drive::Slc) { c.blocks = 8; c.pagesPerBlock = 8; c.opRatio = 0.25; c.slcBlocks = 2; c.timing = {80, 2500, 3000}; c.slcTiming = {20, 150, 3000}; }
+        else if (d == Drive::Geo) { c.blocks = 16; c.pagesPerBlock = 4; c.opRatio = 0.25; c.slcBlocks = 0; c.channels = 2; c.diesPerChannel = 2;
+                                    c.timing = {80, 2500, 3000}; c.channelXferUs = 10; }
+        else { c.blocks = 8; c.pagesPerBlock = 4; c.opRatio = 0.25; c.slcBlocks = 0; c.luPerIu = 4; c.timing = {80, 2500, 3000}; }
         return c;
     }
 
@@ -257,7 +308,9 @@ static void drawDrive(Runner& r) {
 
     for (uint32_t b = 0; b < n.numBlocks(); ++b) {
         const Block& blk = n.block(b);
-        const bool active = int64_t(b) == r.ftl->activeBlock() || int64_t(b) == r.ftl->activeSlcBlock();
+        bool active = false;
+        for (uint32_t d = 0; d < r.ftl->numDies(); ++d)
+            active = active || int64_t(b) == r.ftl->activeBlock(d) || int64_t(b) == r.ftl->activeSlcBlock(d);
         const char* state = active ? "ACTIVE" : blk.writePtr == 0 ? "free" : blk.writePtr == blk.capacity ? "full" : "filling";
         ImGui::BeginGroup();
         ImGui::TextColored(blk.mode == CellMode::SLC ? ImVec4(0.45f, 0.85f, 0.6f, 1) : ImVec4(0.6f, 0.75f, 1, 1),
@@ -281,6 +334,9 @@ static void drawDrive(Runner& r) {
             else if (active && !unused) dl->AddRect(p0, p1, IM_COL32(255, 255, 255, 90), 4.0f, 0, 1.0f);
             char txt[32];
             if (unused) std::snprintf(txt, sizeof txt, "-");
+            else if (st == PageState::Valid && r.cfg.luPerIu > 1)
+                std::snprintf(txt, sizeof txt, "%lld-%lld", (long long)r.ftl->lpnAt(ppn) * r.cfg.luPerIu,
+                              (long long)r.ftl->lpnAt(ppn) * r.cfg.luPerIu + r.cfg.luPerIu - 1);
             else if (st == PageState::Valid) std::snprintf(txt, sizeof txt, "%lld", (long long)r.ftl->lpnAt(ppn));
             else if (st == PageState::Invalid) std::snprintf(txt, sizeof txt, "x");
             else txt[0] = 0;
@@ -294,6 +350,9 @@ static void drawDrive(Runner& r) {
                 ImGui::BeginTooltip();
                 ImGui::Text("PPN %llu = block %u, page %u", (unsigned long long)ppn, b, p);
                 if (unused) ImGui::TextUnformatted("not used: SLC mode stores 1 bit per cell, so only the first 1/4 of the pages are usable");
+                else if (st == PageState::Valid && r.cfg.luPerIu > 1)
+                    ImGui::Text("valid: holds IU %lld = LBAs %lld-%lld (16 KB)", (long long)r.ftl->lpnAt(ppn),
+                                (long long)r.ftl->lpnAt(ppn) * r.cfg.luPerIu, (long long)r.ftl->lpnAt(ppn) * r.cfg.luPerIu + r.cfg.luPerIu - 1);
                 else if (st == PageState::Valid) ImGui::Text("valid: holds LBA %lld", (long long)r.ftl->lpnAt(ppn));
                 else if (st == PageState::Invalid) ImGui::TextUnformatted("invalid: an old copy, garbage until the block is erased");
                 else ImGui::TextUnformatted("free: erased, ready to program");
@@ -307,32 +366,215 @@ static void drawDrive(Runner& r) {
         ImGui::Dummy(ImVec2(float(ppb) * (cell + gap), cell));
         ImGui::Spacing();
     }
-    ImGui::TextDisabled("big number = LBA stored on the page,  x = invalid,  - = unused in SLC mode,  small number = PPN");
+    ImGui::TextDisabled(r.cfg.luPerIu > 1 ? "big text = the LBAs (one IU) stored on the page,  x = invalid,  small number = PPN"
+                                          : "big number = LBA stored on the page,  x = invalid,  - = unused in SLC mode,  small number = PPN");
     ImGui::TextDisabled("white box = active block,  amber outline = changed by the last step.  Hover any page for details.");
+}
+
+// Step 1: one column per die, so striping is visible at a glance
+static void drawDies(Runner& r) {
+    const Nand& n = r.ftl->nand();
+    const uint32_t ppb = n.pagesPerBlock(), dies = r.ftl->numDies();
+    ImDrawList* dl = ImGui::GetWindowDrawList();
+    const float cell = 40.0f, gap = 5.0f, label = 74.0f, colW = label + float(ppb) * (cell + gap) + 28.0f;
+    const ImU32 dieCol[4] = {IM_COL32(120, 170, 255, 255), IM_COL32(255, 170, 90, 255), IM_COL32(150, 220, 140, 255), IM_COL32(230, 130, 220, 255)};
+    const ImU32 cFree = IM_COL32(38, 42, 52, 255), cValid = IM_COL32(52, 178, 124, 255), cInvalid = IM_COL32(184, 78, 72, 255),
+                cChanged = IM_COL32(255, 190, 60, 255);
+    const ImVec2 o = ImGui::GetCursorScreenPos();
+    const uint32_t rows = n.numBlocks() / dies;
+    for (uint32_t d = 0; d < dies; ++d) {
+        const float x = o.x + float(d) * colW;
+        char head[64];
+        std::snprintf(head, sizeof head, "Die %u   (channel %u)", d, r.ftl->channelOf(d));
+        dl->AddText(ImVec2(x, o.y), dieCol[d % 4], head);
+        for (uint32_t k = 0; k < rows; ++k) {
+            const uint32_t b = d + k * dies;                      // blocks interleave: block b lives on die b % dies
+            const Block& blk = n.block(b);
+            const float y = o.y + 26.0f + float(k) * (cell + 12.0f);
+            char bl[48];
+            std::snprintf(bl, sizeof bl, "B%-2u e%u", b, blk.eraseCount);
+            dl->AddText(ImVec2(x, y + cell / 2 - 8), IM_COL32(200, 205, 215, 255), bl);
+            const bool active = int64_t(b) == r.ftl->activeBlock(d);
+            for (uint32_t p = 0; p < ppb; ++p) {
+                const uint64_t ppn = uint64_t(b) * ppb + p;
+                const ImVec2 p0(x + label + float(p) * (cell + gap), y), p1(p0.x + cell, p0.y + cell);
+                const PageState st = blk.pages[p];
+                dl->AddRectFilled(p0, p1, st == PageState::Valid ? cValid : st == PageState::Invalid ? cInvalid : cFree, 5.0f);
+                const bool changed = ppn < r.prevState.size() && (r.prevState[ppn] != st || r.prevLpn[ppn] != r.ftl->lpnAt(ppn));
+                if (changed) dl->AddRect(p0, p1, cChanged, 4.0f, 0, 3.0f);
+                char txt[16] = "";
+                if (st == PageState::Valid) std::snprintf(txt, sizeof txt, "%lld", (long long)r.ftl->lpnAt(ppn));
+                else if (st == PageState::Invalid) std::snprintf(txt, sizeof txt, "x");
+                const ImVec2 ts = ImGui::CalcTextSize(txt);
+                dl->AddText(ImVec2(p0.x + (cell - ts.x) / 2, p0.y + (cell - ts.y) / 2), IM_COL32(255, 255, 255, 235), txt);
+            }
+            if (active) {
+                const float w = float(ppb) * (cell + gap) - gap;
+                dl->AddRect(ImVec2(x + label - 3, y - 3), ImVec2(x + label + w + 3, y + cell + 3), IM_COL32(255, 255, 255, 255), 6.0f, 0, 2.0f);
+            }
+        }
+    }
+    ImGui::Dummy(ImVec2(float(dies) * colW, 26.0f + float(rows) * (cell + 12.0f)));
+    ImGui::TextDisabled("number = LBA on the page,  x = invalid,  e = erase count,  white box = that die's active block,  amber = changed by the last step");
+}
+
+// Step 1: per-die / per-channel busy time and the parallel speedup
+static void drawDieTiming(Runner& r) {
+    ImGui::SeparatorText("Busy time: every die works at the same time");
+    const uint32_t dies = r.ftl->numDies();
+    uint64_t most = 1;
+    for (uint32_t d = 0; d < dies; ++d) most = std::max(most, r.ftl->dieBusyUs(d));
+    for (uint32_t d = 0; d < dies; ++d) {
+        char l[48]; std::snprintf(l, sizeof l, "%.1f ms", double(r.ftl->dieBusyUs(d)) / 1000.0);
+        ImGui::Text("die %u", d); ImGui::SameLine(80);
+        ImGui::ProgressBar(float(double(r.ftl->dieBusyUs(d)) / double(most)), ImVec2(420, 0), l);
+    }
+    for (uint32_t c = 0; c < r.cfg.channels; ++c) {
+        char l[48]; std::snprintf(l, sizeof l, "%.2f ms of transfers", double(r.ftl->channelBusyUs(c)) / 1000.0);
+        ImGui::Text("ch %u", c); ImGui::SameLine(80);
+        ImGui::ProgressBar(float(double(r.ftl->channelBusyUs(c)) / double(most)), ImVec2(420, 0), l);
+    }
+    const double serial = double(r.ftl->stats.simTimeUs) / 1000.0, parallel = double(r.ftl->makespanUs()) / 1000.0;
+    ImGui::Text("one die doing everything: %.1f ms     4 dies in parallel (busiest die): %.1f ms     speedup %.1fx",
+                serial, parallel, parallel > 0 ? serial / parallel : 0.0);
+}
+
+// Step 2: queue-depth sweep and GC tail latency, computed once with the real FTL
+static void drawQueueDepth(Runner&) {
+    struct Data { bool ready = false; double qd[6], iops[6], p50[6], p99[6]; std::vector<double> idx, lat; double tp50 = 0, tp99 = 0, tmax = 0; };
+    static Data D;
+    if (!D.ready) {
+        const uint32_t qds[6] = {1, 2, 4, 8, 16, 32};
+        for (int i = 0; i < 6; ++i) {
+            Config c; c.slcBlocks = 0; c.channels = 2; c.diesPerChannel = 2; c.timing = {80, 2500, 3000}; c.channelXferUs = 10;
+            WorkloadConfig wl; wl.pattern = Pattern::Sequential; wl.precondition = false;
+            const QdResult q = runQueueDepth(c, wl, qds[i], 2000);
+            D.qd[i] = i; D.iops[i] = q.iops; D.p50[i] = double(q.p50Us) / 1000.0; D.p99[i] = double(q.p99Us) / 1000.0;
+        }
+        Config c; c.slcBlocks = 0; c.channels = 2; c.diesPerChannel = 2; c.timing = {80, 2500, 3000}; c.channelXferUs = 10;
+        WorkloadConfig wl; wl.pattern = Pattern::UniformRandom; wl.precondition = true;
+        const QdResult q = runQueueDepth(c, wl, 1, 20000);
+        for (size_t i = 0; i < q.latenciesUs.size(); ++i) { D.idx.push_back(double(i)); D.lat.push_back(double(q.latenciesUs[i]) / 1000.0); }
+        D.tp50 = double(q.p50Us) / 1000.0; D.tp99 = double(q.p99Us) / 1000.0; D.tmax = double(q.maxUs) / 1000.0;
+        D.ready = true;
+    }
+    static const char* labels[6] = {"1", "2", "4", "8", "16", "32"};
+    ImGui::SeparatorText("Queue depth: 4 dies, 4 KB sequential writes (runQueueDepth)");
+    ImGui::TextWrapped("The host keeps QD commands in flight. One command can only keep one die busy, so 4 dies need QD >= 4. "
+                       "Past that, IOPS stays flat and the extra commands just wait: latency x IOPS = QD (Little's law).");
+    const float w = (ImGui::GetContentRegionAvail().x - 12) / 2;
+    if (ImPlot::BeginPlot("IOPS vs queue depth", ImVec2(w, 300))) {
+        ImPlot::SetupAxes("queue depth", "IOPS");
+        ImPlot::SetupAxisTicks(ImAxis_X1, D.qd, 6, labels);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, 0, 1800, ImPlotCond_Always);
+        ImPlot::SetNextMarkerStyle(ImPlotMarker_Circle, 5);
+        ImPlot::PlotLine("IOPS", D.qd, D.iops, 6);
+        ImPlot::EndPlot();
+    }
+    ImGui::SameLine();
+    if (ImPlot::BeginPlot("Latency vs queue depth", ImVec2(w, 300))) {
+        ImPlot::SetupAxes("queue depth", "latency (ms)");
+        ImPlot::SetupAxisTicks(ImAxis_X1, D.qd, 6, labels);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, 0, 22, ImPlotCond_Always);
+        ImPlot::SetNextMarkerStyle(ImPlotMarker_Circle, 5);
+        ImPlot::PlotLine("median (p50)", D.qd, D.p50, 6);
+        ImPlot::SetNextMarkerStyle(ImPlotMarker_Square, 4);
+        ImPlot::PlotLine("p99", D.qd, D.p99, 6);
+        ImPlot::EndPlot();
+    }
+    ImGui::SeparatorText("GC tail latency: 20,000 random 4 KB writes on a full drive, QD 1");
+    ImGui::TextWrapped("Most writes take one program (2.5 ms). The unlucky ones land on a die that is busy with garbage collection "
+                       "and wait for the whole GC: median %.1f ms, p99 %.0f ms, worst %.0f ms.", D.tp50, D.tp99, D.tmax);
+    if (ImPlot::BeginPlot("Latency of every write", ImVec2(-1, 300))) {
+        ImPlot::SetupAxes("write number", "latency (ms, log scale)");
+        ImPlot::SetupAxisScale(ImAxis_Y1, ImPlotScale_Log10);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, 1, 400, ImPlotCond_Always);
+        ImPlot::SetNextMarkerStyle(ImPlotMarker_Circle, 1.5f);
+        ImPlot::PlotScatter("each write", D.idx.data(), D.lat.data(), int(D.idx.size()));
+        ImPlot::PlotInfLines("p50", &D.tp50, 1, ImPlotInfLinesFlags_Horizontal);
+        ImPlot::PlotInfLines("p99", &D.tp99, 1, ImPlotInfLinesFlags_Horizontal);
+        ImPlot::EndPlot();
+    }
+}
+
+// Step 3: the IU trade-off on a bigger drive (same LBA capacity for every IU size)
+static void drawIuTradeoff(Runner&) {
+    struct Data { bool ready = false; double x[4] = {0, 1, 2, 3}, mapKb[4], amp[8]; };
+    static Data D;
+    if (!D.ready) {
+        const uint32_t lus[4] = {1, 2, 4, 8};
+        for (int i = 0; i < 4; ++i) {
+            for (int mode = 0; mode < 2; ++mode) {
+                Config c; c.blocks = 512 / lus[i]; c.slcBlocks = 0; c.luPerIu = lus[i];
+                Ftl ftl(c);
+                NvmeController ctrl(ftl);
+                auto run = [&](NvmeCommand cmd) { ctrl.submit(cmd); ctrl.process(1); NvmeCompletion d{}; while (ctrl.popCompletion(d)) {} };
+                const uint64_t n = ftl.logicalPages() / 4 * 4;
+                for (uint64_t l = 0; l < n; l += 4) run({0, NvmeOpcode::Write, l, 3});
+                ftl.stats = Stats{};
+                Rng rng(7);
+                for (uint64_t k = 0; k < 30000; ++k)
+                    run(mode == 0 ? NvmeCommand{0, NvmeOpcode::Write, rng.below(n), 0} : NvmeCommand{0, NvmeOpcode::Write, (k * 4) % n, 3});
+                D.amp[mode * 4 + i] = double(ftl.stats.nandWrites) * lus[i] / double(ftl.stats.hostWrites);
+                D.mapKb[i] = double(ftl.mapEntries()) * 4 / 1024.0;
+            }
+        }
+        D.ready = true;
+    }
+    static const char* labels[4] = {"4 KB IU", "8 KB IU", "16 KB IU", "32 KB IU"};
+    static const char* series[2] = {"4 KB random writes", "16 KB aligned writes"};
+    ImGui::SeparatorText("The trade-off on a bigger drive (same capacity for every IU size)");
+    ImGui::TextWrapped("Bigger IUs shrink the map that has to fit in DRAM (at 122 TB: ~120 GB with 4 KB IUs, ~30 GB with 16 KB). "
+                       "Large aligned writes pay nothing for it; small random writes rewrite a whole IU every time.");
+    const float w = (ImGui::GetContentRegionAvail().x - 12) / 2;
+    if (ImPlot::BeginPlot("Map size (KB of DRAM)", ImVec2(w, 280))) {
+        ImPlot::SetupAxes(nullptr, "KB");
+        ImPlot::SetupAxisTicks(ImAxis_X1, D.x, 4, labels);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, 0, D.mapKb[0] * 1.15, ImPlotCond_Always);
+        ImPlot::PlotBars("map", D.x, D.mapKb, 4, 0.6);
+        ImPlot::EndPlot();
+    }
+    ImGui::SameLine();
+    if (ImPlot::BeginPlot("NAND bytes written per host byte", ImVec2(w, 280))) {
+        ImPlot::SetupAxes(nullptr, "x");
+        ImPlot::SetupAxisTicks(ImAxis_X1, D.x, 4, labels);
+        ImPlot::SetupAxisLimits(ImAxis_Y1, 0, *std::max_element(D.amp, D.amp + 8) * 1.15, ImPlotCond_Always);
+        ImPlot::PlotBarGroups(series, D.amp, 2, 4, 0.7);
+        ImPlot::EndPlot();
+    }
 }
 
 static void drawMappingAndStats(Runner& r) {
     const Stats& s = r.ftl->stats;
-    ImGui::SeparatorText("Mapping table (l2p): LBA -> PPN");
+    const uint32_t lu = r.cfg.luPerIu;
+    ImGui::SeparatorText(lu > 1 ? "Mapping table (l2p): one entry per IU -> PPN" : "Mapping table (l2p): LBA -> PPN");
     int shown = 0;
-    for (uint64_t l = 0; l < r.ftl->logicalPages(); ++l) {
+    for (uint64_t l = 0; l < r.ftl->logicalPages(); l += lu) {
         const int64_t ppn = r.ftl->ppnOf(l);
         if (ppn < 0) continue;
-        if (shown % 8) ImGui::SameLine();
-        ImGui::Text("%2llu -> %-3lld", (unsigned long long)l, (long long)ppn);
+        if (shown % (lu > 1 ? 4 : 8)) ImGui::SameLine();
+        if (lu > 1) ImGui::Text("IU %llu (LBA %llu-%llu) -> %-3lld   ", (unsigned long long)(l / lu), (unsigned long long)l,
+                                (unsigned long long)(l + lu - 1), (long long)ppn);
+        else ImGui::Text("%2llu -> %-3lld", (unsigned long long)l, (long long)ppn);
         ++shown;
     }
     if (!shown) ImGui::TextDisabled("(nothing mapped yet)");
     ImGui::TextDisabled("%llu LBAs on this drive; unmapped LBAs aren't listed", (unsigned long long)r.ftl->logicalPages());
 
     ImGui::SeparatorText("Counters");
-    ImGui::Text("host writes %llu   NAND writes %llu   WAF %.2f   GC runs %llu   pages migrated by GC %llu",
-                (unsigned long long)s.hostWrites, (unsigned long long)s.nandWrites, s.waf(),
+    ImGui::Text(r.cfg.luPerIu > 1 ? "host LBAs written %llu   NAND pages written %llu   (WAF in bytes %.2f)   GC runs %llu   pages migrated by GC %llu"
+                                  : "host writes %llu   NAND writes %llu   WAF %.2f   GC runs %llu   pages migrated by GC %llu",
+                (unsigned long long)s.hostWrites, (unsigned long long)s.nandWrites,
+                r.cfg.luPerIu > 1 && s.hostWrites ? double(s.nandWrites) * r.cfg.luPerIu / double(s.hostWrites) : s.waf(),
                 (unsigned long long)s.gcRuns, (unsigned long long)s.migratedPages);
     if (r.cfg.slcBlocks)
         ImGui::Text("SLC writes %llu   QLC writes %llu   folds %llu   absorbed %llu   QLC writes per host write %.2f",
                     (unsigned long long)s.slcWrites, (unsigned long long)s.qlcWrites, (unsigned long long)s.folds,
                     (unsigned long long)s.absorbedPages, s.qlcPerHost());
+    if (lu > 1)
+        ImGui::Text("read-modify-write reads %llu   NAND bytes written per host byte %.2f   map entries %llu (for %llu LBAs)",
+                    (unsigned long long)s.rmwReads, s.hostWrites ? double(s.nandWrites) * lu / double(s.hostWrites) : 0.0,
+                    (unsigned long long)r.ftl->mapEntries(), (unsigned long long)r.ftl->logicalPages());
     ImGui::Text("simulated time %.3f ms", double(s.simTimeUs) / 1000.0);
 }
 
@@ -372,7 +614,15 @@ static void window(Runner& r) {
     ImGui::Text("%s", sc.name);
     ImGui::SameLine();
     ImGui::TextDisabled("  drive: %s", sc.drive == Drive::Tiny ? "4 blocks x 4 pages, 8 LBAs (TC1-TC7)"
-                                                               : "8 blocks x 8 pages, B0-B1 SLC, 36 LBAs (TC-S / TC-N)");
+                                     : sc.drive == Drive::Slc ? "8 blocks x 8 pages, B0-B1 SLC, 36 LBAs (TC-S / TC-N)"
+                                     : sc.drive == Drive::Geo ? "2 channels x 2 dies, 16 blocks x 4 pages, 48 LBAs (TC-G)"
+                                                              : "8 blocks x 4 pages, 16 KB IU = 4 LBAs per page, 96 LBAs (TC-I)");
+    if (total == 0) {                                  // chart-only scenario (Step 2)
+        sc.extra(r);
+        ImGui::EndChild();
+        ImGui::End();
+        return;
+    }
     if (ImGui::Button("Restart")) r.runTo(0);
     ImGui::SameLine();
     ImGui::BeginDisabled(r.done == 0);
@@ -414,8 +664,10 @@ static void window(Runner& r) {
     }
 
     ImGui::SeparatorText("The flash: every block and page");
-    drawDrive(r);
+    if (sc.drive == Drive::Geo) drawDies(r);
+    else drawDrive(r);
     drawMappingAndStats(r);
+    if (sc.extra) sc.extra(r);
     ImGui::EndChild();
     ImGui::End();
 }
