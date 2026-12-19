@@ -87,6 +87,9 @@ That's why high-capacity QLC drives use large IUs, and why they suit large, sequ
 
 ![The IU trade-off](docs/images/iu_tradeoff.png)
 
+- **Step 4:** a PCIe/NVMe register interface: doorbells, submission/completion queues in host
+  memory, DMA with PRP lists, MSI-X interrupts, Identify and SMART.
+
 ## Build and run
 
 Needs CMake 3.20+ and a C++17 compiler. The GUI's libraries (GLFW, Dear ImGui, ImPlot) download automatically.
