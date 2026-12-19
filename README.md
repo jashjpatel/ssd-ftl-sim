@@ -124,6 +124,9 @@ gui/             ImGui step-through GUI (ftl_gui)
 
 ## Next
 
-- **Step 4:** a real PCIe/NVMe register interface: doorbells, queues in host memory, DMA with PRPs, MSI-X
-  interrupts, Identify and SMART (in progress).
-- **Step 5:** a host-side driver: controller start-up, per-core queues, and a block-device API.
+- **Step 5:** a host-side driver: controller start-up, per-core queues, and a block-device API. (in-progress)
+
+- **Step 6:** simulation vs. real hardware. Runs the same workloads on a real NVMe SSD
+  (SanDisk Optimus GX 7100, 500 GB, in a USB-C enclosure) with `fio` and `smartctl`, and on the
+  simulator, then compares the results: the SLC cache write cliff, recovery after idle time,
+  IOPS and latency vs. queue depth, and SMART data units written (planned).
