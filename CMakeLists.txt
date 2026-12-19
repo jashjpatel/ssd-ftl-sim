@@ -18,6 +18,7 @@ add_library(ftl_core STATIC
   core/ftl.cpp
   core/nvme.cpp
   core/workload.cpp
+  core/pcie.cpp
 )
 target_include_directories(ftl_core PUBLIC core)
 if(MSVC)

@@ -3,6 +3,7 @@
 #include <cstdio>
 #include "workload.hpp"
 #include "nvme.hpp"
+#include "pcie.hpp"
 
 static void header() {
     std::printf("%-38s %9s %8s %7s %8s %6s %8s %8s %6s %9s\n",
@@ -114,6 +115,46 @@ int main() {
         }
         std::printf("%3u KB %12.0f %24.2f %24.2f\n", lu * 4, double(entries) * 4 / 1024.0, waf[0], waf[1]);
     }
-    std::printf("(map = 4 bytes per entry. At 122 TB a 4 KB IU needs ~120 GB of map; a 16 KB IU ~30 GB.)\n\n");
+    std::printf("(map = 4 bytes per entry. At 122 TB a 4 KB IU needs ~120 GB of map; a 16 KB IU ~30 GB.)\n");
+
+    std::printf("\n-- 9. SMART log after 4 drive-writes of 4 KB random writes, through PCIe (like `smartctl -a`)\n");
+    {
+        Config c = drive; c.slcBlocks = 0;
+        Ftl ftl(c);
+        HostMemory mem(1u << 20);
+        PcieNvmeDevice dev(ftl, mem);
+        const uint64_t ASQ = 0x0000, ACQ = 0x1000, IOSQ = 0x2000, IOCQ = 0x3000, BUF = 0x10000, LOG = 0x20000;
+        const uint16_t Q = 64;
+        uint16_t aTail = 0, aHead = 0, sTail = 0, cHead = 0;
+        dev.mmioWrite(NvmeReg::AQA, uint32_t(Q - 1) << 16 | (Q - 1));
+        dev.mmioWrite(NvmeReg::ASQ, ASQ); dev.mmioWrite(NvmeReg::ACQ, ACQ); dev.mmioWrite(NvmeReg::CC, 1);
+        auto admin = [&](SqEntry e) {
+            mem.write(ASQ + aTail * 64ULL, &e, 64); aTail = uint16_t((aTail + 1) % Q);
+            dev.mmioWrite(NvmeReg::DOORBELL, aTail);
+            aHead = uint16_t((aHead + 1) % Q); dev.mmioWrite(NvmeReg::DOORBELL + 4, aHead);
+        };
+        SqEntry cq{}; cq.opc = AdminOpcode::CreateIoCq; cq.prp1 = IOCQ; cq.cdw10 = uint32_t(Q - 1) << 16 | 1; cq.cdw11 = 1u << 16 | 3; admin(cq);
+        SqEntry sq{}; sq.opc = AdminOpcode::CreateIoSq; sq.prp1 = IOSQ; sq.cdw10 = uint32_t(Q - 1) << 16 | 1; sq.cdw11 = 1u << 16 | 1; admin(sq);
+        Rng rng(3);
+        const uint64_t n = ftl.logicalPages();
+        for (uint64_t i = 0; i < 4 * n; ++i) {
+            SqEntry e{}; e.opc = uint8_t(NvmeOpcode::Write); e.nsid = 1; e.prp1 = BUF;
+            const uint64_t lba = rng.below(n); e.cdw10 = uint32_t(lba); e.cdw11 = uint32_t(lba >> 32);
+            mem.write(IOSQ + sTail * 64ULL, &e, 64); sTail = uint16_t((sTail + 1) % Q);
+            dev.mmioWrite(NvmeReg::DOORBELL + 8, sTail);
+            cHead = uint16_t((cHead + 1) % Q); dev.mmioWrite(NvmeReg::DOORBELL + 12, cHead);
+        }
+        SqEntry lg{}; lg.opc = AdminOpcode::GetLogPage; lg.prp1 = LOG; lg.cdw10 = 0x02 | (127u << 16); admin(lg);
+        uint8_t used = 0; uint64_t units = 0, cmds = 0;
+        mem.read(LOG + 5, &used, 1); mem.read(LOG + 48, &units, 8); mem.read(LOG + 80, &cmds, 8);
+        std::printf("Percentage Used:      %u%%   (max QLC erase count / %u rated P/E cycles)\n", used, dev.ratedPeCycles);
+        std::printf("Data Units Written:   %llu [%.0f MB]   (thousands of 512-byte units)\n",
+                    (unsigned long long)units, double(units) * 512000 / 1e6);
+        std::printf("Host Write Commands:  %llu\n", (unsigned long long)cmds);
+        std::printf("NAND writes / host writes (WAF, not in SMART): %.2f\n", ftl.stats.waf());
+        std::printf("MSI-X interrupts: admin %llu, I/O %llu;  DMA traffic %.0f MB\n", (unsigned long long)dev.interrupts(0),
+                    (unsigned long long)dev.interrupts(1), double(dev.dmaBytes()) / 1e6);
+    }
+    std::printf("\n");
     return 0;
 }

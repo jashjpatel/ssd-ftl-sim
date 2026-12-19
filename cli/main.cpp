@@ -1,9 +1,11 @@
+#include <string>
 #include <cstdio>
 #include <stdexcept>
 #include <algorithm>
 #include <climits>
 #include "ftl.hpp"
 #include "nvme.hpp"
+#include "pcie.hpp"
 #include "workload.hpp"
 
 static int failures = 0;
@@ -778,6 +780,247 @@ static void tcI6_iu_tradeoff() {
     CHECK(s4.byteWaf < 1.01 && s4.rmwPerHost == 0);        // aligned 16 KB writes: no penalty at all
 }
 
+// ---------------------------------------------------------------------------
+// Step 4: PCIe + NVMe registers, queues in host memory, DMA, interrupts
+// ---------------------------------------------------------------------------
+// MiniHost plays the CPU + OS: it lays queues out in host memory, writes commands there,
+// rings doorbells, and reads completions back. (Step 5 turns this into a real driver.)
+struct MiniHost {
+    static constexpr uint64_t ASQ = 0x0000, ACQ = 0x1000, IOSQ = 0x2000, IOCQ = 0x3000, DATA = 0x10000;
+    HostMemory mem{1u << 20};
+    Ftl ftl;
+    PcieNvmeDevice dev;
+    uint16_t asqTail = 0, acqHead = 0, iosqTail = 0, iocqHead = 0, cid = 0;
+    bool acqPhase = true, iocqPhase = true;
+    uint16_t aSize = 8, ioSqSize = 16, ioCqSize = 16;
+
+    explicit MiniHost(const Config& c) : ftl(c), dev(ftl, mem) {}
+    void enable() {
+        dev.mmioWrite(NvmeReg::AQA, uint32_t(aSize - 1) << 16 | uint32_t(aSize - 1));
+        dev.mmioWrite(NvmeReg::ASQ, ASQ);
+        dev.mmioWrite(NvmeReg::ACQ, ACQ);
+        dev.mmioWrite(NvmeReg::CC, 1);
+    }
+    CqEntry reap(uint64_t cqBase, uint16_t& head, bool& phase, uint16_t size, uint32_t doorbell) {
+        CqEntry c{};
+        mem.read(cqBase + uint64_t(head) * 16, &c, 16);
+        CHECK((c.status & 1) == (phase ? 1 : 0));          // a NEW entry carries the current phase
+        head = uint16_t((head + 1) % size);
+        if (head == 0) phase = !phase;
+        dev.mmioWrite(doorbell, head);                     // CQ head doorbell: slot is free again
+        return c;
+    }
+    CqEntry admin(SqEntry e) {
+        e.cid = ++cid;
+        mem.write(ASQ + uint64_t(asqTail) * 64, &e, 64);
+        asqTail = uint16_t((asqTail + 1) % aSize);
+        dev.mmioWrite(NvmeReg::DOORBELL + 0, asqTail);     // SQ 0 tail doorbell
+        return reap(ACQ, acqHead, acqPhase, aSize, NvmeReg::DOORBELL + 4);
+    }
+    void createIoQueues(uint16_t vector) {
+        SqEntry cq{}; cq.opc = AdminOpcode::CreateIoCq; cq.prp1 = IOCQ;
+        cq.cdw10 = uint32_t(ioCqSize - 1) << 16 | 1;  cq.cdw11 = uint32_t(vector) << 16 | 2 | 1;
+        CHECK((admin(cq).status >> 1) == 0);
+        SqEntry sq{}; sq.opc = AdminOpcode::CreateIoSq; sq.prp1 = IOSQ;
+        sq.cdw10 = uint32_t(ioSqSize - 1) << 16 | 1;  sq.cdw11 = 1u << 16 | 1;
+        CHECK((admin(sq).status >> 1) == 0);
+    }
+    CqEntry io(SqEntry e) {
+        e.cid = ++cid; e.nsid = 1;
+        mem.write(IOSQ + uint64_t(iosqTail) * 64, &e, 64);
+        iosqTail = uint16_t((iosqTail + 1) % ioSqSize);
+        dev.mmioWrite(NvmeReg::DOORBELL + 8, iosqTail);    // SQ 1 tail doorbell
+        return reap(IOCQ, iocqHead, iocqPhase, ioCqSize, NvmeReg::DOORBELL + 12);
+    }
+    static SqEntry rw(NvmeOpcode op, uint64_t slba, uint16_t nlb, uint64_t prp1, uint64_t prp2 = 0) {
+        SqEntry e{}; e.opc = uint8_t(op); e.cdw10 = uint32_t(slba); e.cdw11 = uint32_t(slba >> 32);
+        e.cdw12 = nlb; e.prp1 = prp1; e.prp2 = prp2;
+        return e;
+    }
+};
+static Config pcieConfig() { Config c; c.blocks = 32; c.pagesPerBlock = 16; c.opRatio = 0.25; c.slcBlocks = 0; return c; }
+static uint16_t sc(const CqEntry& c) { return uint16_t((c.status >> 1) & 0xFF); }
+static uint16_t sct(const CqEntry& c) { return uint16_t((c.status >> 9) & 7); }
+
+static void tcP1_registers() {
+    std::printf("TC-P1: capability registers, enable, reset, shutdown\n");
+    MiniHost h(pcieConfig());
+    const uint64_t cap = h.dev.mmioRead(NvmeReg::CAP);
+    CHECK((cap & 0xFFFF) == 1023 && ((cap >> 37) & 1) == 1);
+    CHECK(h.dev.mmioRead(NvmeReg::VS) == 0x00010400);
+    CHECK(h.dev.mmioRead(NvmeReg::CSTS) == 0);              // not ready until enabled
+    h.enable();
+    CHECK((h.dev.mmioRead(NvmeReg::CSTS) & 1) == 1);        // RDY
+    h.dev.mmioWrite(NvmeReg::CC, 0);                         // reset
+    CHECK(h.dev.mmioRead(NvmeReg::CSTS) == 0);
+    h.dev.mmioWrite(NvmeReg::CC, 1 | (1u << 14));            // enable + normal shutdown notice
+    CHECK(((h.dev.mmioRead(NvmeReg::CSTS) >> 2) & 3) == 2);  // SHST: shutdown complete
+}
+
+static void tcP2_identify_controller() {
+    std::printf("TC-P2: Identify Controller through the admin queue (doorbell -> DMA -> completion -> interrupt)\n");
+    MiniHost h(pcieConfig());
+    h.enable();
+    SqEntry e{}; e.opc = AdminOpcode::Identify; e.cdw10 = 1; e.prp1 = MiniHost::DATA;
+    const CqEntry c = h.admin(e);
+    CHECK(c.status == 1 && c.cid == 1 && c.sqHead == 1 && c.sqId == 0);   // phase 1, success
+    CHECK(h.dev.interrupts(0) == 1);
+    char mn[13] = {};
+    h.mem.read(MiniHost::DATA + 24, mn, 12);
+    CHECK(std::string(mn) == "Jash FTL Sim");
+    uint8_t mdts = 0; uint32_t nn = 0;
+    h.mem.read(MiniHost::DATA + 77, &mdts, 1);
+    h.mem.read(MiniHost::DATA + 516, &nn, 4);
+    CHECK(mdts == 5 && nn == 1);
+}
+
+static void tcP3_identify_namespace() {
+    std::printf("TC-P3: Identify Namespace reports the drive's size and 4 KB LBAs\n");
+    MiniHost h(pcieConfig());
+    h.enable();
+    SqEntry e{}; e.opc = AdminOpcode::Identify; e.cdw10 = 0; e.nsid = 1; e.prp1 = MiniHost::DATA;
+    CHECK(sc(h.admin(e)) == 0);
+    uint64_t nsze = 0; uint32_t lbaf = 0;
+    h.mem.read(MiniHost::DATA, &nsze, 8);
+    h.mem.read(MiniHost::DATA + 128, &lbaf, 4);
+    CHECK(nsze == h.ftl.logicalPages());
+    CHECK(((lbaf >> 16) & 0xFF) == 12);                      // 2^12 = 4096 bytes
+}
+
+static void tcP4_dma_write_read() {
+    std::printf("TC-P4: data moves by DMA: write 2 pages, read them back\n");
+    MiniHost h(pcieConfig());
+    h.enable(); h.createIoQueues(1);
+    std::vector<uint8_t> a(4096, 0xA5), b(4096, 0x5A), out(4096);
+    h.mem.write(MiniHost::DATA, a.data(), 4096);
+    h.mem.write(MiniHost::DATA + 4096, b.data(), 4096);
+    CHECK(h.io(MiniHost::rw(NvmeOpcode::Write, 10, 1, MiniHost::DATA, MiniHost::DATA + 4096)).status == 1);
+    CHECK(h.ftl.stats.hostWrites == 2);
+    CHECK(h.dev.interrupts(1) == 1);                         // I/O CQ uses vector 1
+    CHECK(h.io(MiniHost::rw(NvmeOpcode::Read, 10, 1, 0x80000, 0x81000)).status == 1);
+    h.mem.read(0x80000, out.data(), 4096); CHECK(out == a);
+    h.mem.read(0x81000, out.data(), 4096); CHECK(out == b);
+    std::vector<uint8_t> ff(4096, 0xFF);
+    h.mem.write(0x82000, ff.data(), 4096);
+    CHECK(h.io(MiniHost::rw(NvmeOpcode::Read, 50, 0, 0x82000)).status == 1);   // never written
+    h.mem.read(0x82000, out.data(), 4096);
+    CHECK(out == std::vector<uint8_t>(4096, 0));             // unmapped LBAs read as zeros
+}
+
+static void tcP5_prp_list() {
+    std::printf("TC-P5: an 8-page transfer uses a PRP list (pages scattered in host memory)\n");
+    MiniHost h(pcieConfig());
+    h.enable(); h.createIoQueues(1);
+    const uint64_t list = 0x40000, readList = 0x41000;
+    for (uint32_t k = 0; k < 8; ++k) {
+        std::vector<uint8_t> page(4096, uint8_t(k + 1));
+        const uint64_t at = MiniHost::DATA + uint64_t(k) * 0x2000;      // every other page: not contiguous
+        h.mem.write(at, page.data(), 4096);
+        if (k > 0) h.mem.write(list + (k - 1) * 8, &at, 8);              // list holds pages 1..7
+        const uint64_t rd = 0x50000 + uint64_t(7 - k) * 0x1000;          // read back in REVERSE layout
+        if (k > 0) h.mem.write(readList + (k - 1) * 8, &rd, 8);
+    }
+    CHECK(h.io(MiniHost::rw(NvmeOpcode::Write, 100, 7, MiniHost::DATA, list)).status == 1);
+    CHECK(h.io(MiniHost::rw(NvmeOpcode::Read, 100, 7, 0x50000 + 7 * 0x1000, readList)).status == 1);
+    for (uint32_t k = 0; k < 8; ++k) {
+        uint8_t first = 0, last = 0;
+        h.mem.read(0x50000 + uint64_t(7 - k) * 0x1000, &first, 1);
+        h.mem.read(0x50000 + uint64_t(7 - k) * 0x1000 + 4095, &last, 1);
+        CHECK(first == k + 1 && last == k + 1);
+    }
+}
+
+static void tcP6_phase_and_full_cq() {
+    std::printf("TC-P6: a full CQ makes the SSD wait; the phase tag flips on wrap\n");
+    MiniHost h(pcieConfig());
+    h.ioCqSize = 4; h.ioSqSize = 8;                          // CQ of 4 holds at most 3 unread completions
+    h.enable(); h.createIoQueues(1);
+    std::vector<uint8_t> page(4096, 7);
+    h.mem.write(MiniHost::DATA, page.data(), 4096);
+    for (uint16_t i = 0; i < 5; ++i) {                       // queue 5 writes, ring the doorbell ONCE
+        SqEntry e = MiniHost::rw(NvmeOpcode::Write, i, 0, MiniHost::DATA); e.cid = uint16_t(100 + i); e.nsid = 1;
+        h.mem.write(MiniHost::IOSQ + uint64_t(i) * 64, &e, 64);
+    }
+    h.dev.mmioWrite(NvmeReg::DOORBELL + 8, 5);
+    CHECK(h.ftl.stats.hostWrites == 3);                      // 2 still waiting: the CQ is full
+    CqEntry c[4];
+    for (int i = 0; i < 4; ++i) h.mem.read(MiniHost::IOCQ + uint64_t(i) * 16, &c[i], 16);
+    CHECK((c[0].status & 1) && (c[1].status & 1) && (c[2].status & 1) && c[2].cid == 102);
+    CHECK((c[3].status & 1) == 0);                           // slot 3: nothing new yet (old phase)
+    h.dev.mmioWrite(NvmeReg::DOORBELL + 12, 3);              // host consumed 3: CQ head = 3
+    CHECK(h.ftl.stats.hostWrites == 5);                      // the SSD resumed
+    h.mem.read(MiniHost::IOCQ + 3 * 16, &c[3], 16);
+    h.mem.read(MiniHost::IOCQ + 0 * 16, &c[0], 16);
+    CHECK((c[3].status & 1) == 1 && c[3].cid == 103);        // last slot of the first pass: phase 1
+    CHECK((c[0].status & 1) == 0 && c[0].cid == 104);        // wrapped: second pass uses phase 0
+}
+
+static void tcP7_smart_log() {
+    std::printf("TC-P7: SMART log: data units, command counts, percentage used\n");
+    MiniHost h(pcieConfig());
+    h.enable(); h.createIoQueues(1);
+    for (uint64_t i = 0; i < 10; ++i)                        // 10 commands x 30 LBAs = 300 LBAs = 1.2 MB
+        CHECK(h.io(MiniHost::rw(NvmeOpcode::Write, i * 30, 29, MiniHost::DATA, 0x40000)).status == 1);
+    CHECK(h.io(MiniHost::rw(NvmeOpcode::Read, 0, 1, 0x80000, 0x81000)).status == 1);
+    SqEntry e{}; e.opc = AdminOpcode::GetLogPage; e.cdw10 = 0x02 | (127u << 16); e.prp1 = 0x90000;
+    CHECK(sc(h.admin(e)) == 0);
+    uint64_t unitsRead = 0, unitsWritten = 0, readCmds = 0, writeCmds = 0; uint8_t used = 0;
+    h.mem.read(0x90000 + 5, &used, 1);
+    h.mem.read(0x90000 + 32, &unitsRead, 8);
+    h.mem.read(0x90000 + 48, &unitsWritten, 8);
+    h.mem.read(0x90000 + 64, &readCmds, 8);
+    h.mem.read(0x90000 + 80, &writeCmds, 8);
+    CHECK(unitsWritten == 3);                                // 300 x 4096 / 512 = 2400 units -> 2.4 thousand -> 3 (rounded UP)
+    CHECK(unitsRead == 1);                                   // 16 units -> rounds up to 1
+    CHECK(writeCmds == 10 && readCmds == 1);
+    CHECK(used == 0);                                        // fresh drive
+    h.dev.ratedPeCycles = 4;                                 // pretend the NAND is rated for only 4 erases...
+    for (int r = 0; r < 40; ++r) for (uint64_t i = 0; i < 10; ++i)
+        h.io(MiniHost::rw(NvmeOpcode::Write, i * 30, 29, MiniHost::DATA, 0x40000));
+    CHECK(sc(h.admin(e)) == 0);
+    h.mem.read(0x90000 + 5, &used, 1);
+    uint32_t maxErase = 0;
+    for (uint32_t b = 0; b < h.ftl.nand().numBlocks(); ++b) maxErase = std::max(maxErase, h.ftl.nand().block(b).eraseCount);
+    CHECK(maxErase > 0 && used == std::min<uint32_t>(255, maxErase * 100 / 4));   // ...so it's well past 100%
+}
+
+static void tcP8_errors() {
+    std::printf("TC-P8: errors come back as completion status codes\n");
+    MiniHost h(pcieConfig());
+    h.enable(); h.createIoQueues(1);
+    CqEntry c = h.io(MiniHost::rw(NvmeOpcode::Write, h.ftl.logicalPages(), 0, MiniHost::DATA));
+    CHECK(sct(c) == 0 && sc(c) == NvmeStatus::LbaOutOfRange);
+    c = h.io(MiniHost::rw(NvmeOpcode::Write, 0, 40, MiniHost::DATA, 0x40000));   // 41 pages > MDTS (32)
+    CHECK(sc(c) == NvmeSc::InvalidField);
+    SqEntry bad{}; bad.opc = 0x7F;
+    CHECK(sc(h.admin(bad)) == NvmeStatus::InvalidOpcode);
+    SqEntry sq{}; sq.opc = AdminOpcode::CreateIoSq; sq.prp1 = 0x20000; sq.cdw10 = 7u << 16 | 2; sq.cdw11 = 9u << 16 | 1;
+    c = h.admin(sq);                                         // CQ 9 doesn't exist
+    CHECK(sct(c) == 1 && sc(c) == NvmeSc::CqInvalid);
+    SqEntry id{}; id.opc = AdminOpcode::Identify; id.cdw10 = 5; id.prp1 = MiniHost::DATA;
+    CHECK(sc(h.admin(id)) == NvmeSc::InvalidField);
+    CHECK(h.ftl.stats.hostWrites == 0);                      // nothing reached the FTL
+}
+
+static void tcP9_dsm_trim() {
+    std::printf("TC-P9: Dataset Management (TRIM) with a range list in host memory\n");
+    MiniHost h(pcieConfig());
+    h.enable(); h.createIoQueues(1);
+    std::vector<uint8_t> page(4096, 9);
+    for (uint32_t k = 0; k < 8; ++k) h.mem.write(MiniHost::DATA + k * 4096, page.data(), 4096);
+    for (uint64_t k = 1; k < 8; ++k) { const uint64_t at = MiniHost::DATA + k * 4096; h.mem.write(0x40000 + (k - 1) * 8, &at, 8); }
+    CHECK(h.io(MiniHost::rw(NvmeOpcode::Write, 0, 7, MiniHost::DATA, 0x40000)).status == 1);
+    const uint32_t range[4] = {0, 8, 0, 0};                  // {attributes, 8 LBAs, starting LBA 0 (8 bytes)}
+    h.mem.write(0x70000, range, 16);
+    SqEntry d{}; d.opc = uint8_t(NvmeOpcode::DatasetMgmt); d.prp1 = 0x70000; d.cdw10 = 0; d.cdw11 = 4;  // 1 range, AD
+    CHECK(h.io(d).status == 1);
+    CHECK(h.ftl.ppnOf(3) == -1);
+    CHECK(h.io(MiniHost::rw(NvmeOpcode::Read, 3, 0, 0x80000)).status == 1);
+    std::vector<uint8_t> out(4096);
+    h.mem.read(0x80000, out.data(), 4096);
+    CHECK(out == std::vector<uint8_t>(4096, 0));
+}
+
 static void run(void (*test)()) {
     try { test(); }
     catch (const std::exception& e) { std::printf("  FAIL: exception: %s\n", e.what()); ++failures; }
@@ -823,6 +1066,15 @@ int main() {
     run(tcI4_trim_whole_ius);
     run(tcI5_rmw_latency);
     run(tcI6_iu_tradeoff);
+    run(tcP1_registers);
+    run(tcP2_identify_controller);
+    run(tcP3_identify_namespace);
+    run(tcP4_dma_write_read);
+    run(tcP5_prp_list);
+    run(tcP6_phase_and_full_cq);
+    run(tcP7_smart_log);
+    run(tcP8_errors);
+    run(tcP9_dsm_trim);
     std::printf(failures ? "\n%d CHECK(s) FAILED\n" : "\nAll checks passed\n", failures);
     return failures ? 1 : 0;
 }
