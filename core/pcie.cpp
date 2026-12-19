@@ -46,8 +46,8 @@ void PcieNvmeDevice::mmioWrite(uint32_t offset, uint64_t value) {
         const uint32_t index = (offset - NvmeReg::DOORBELL) / 4;
         // based on index determine which queue it would be in
         const uint16_t qid = uint16_t(index/2);
-        // determine cq 
-        const bool isCq = false;
+        // determine cq based on whether the index is odd or even
+        const bool isCq = index % 2 == 1;
         if (qid >= kMaxQueues) return;
         if (!isCq) {
             Queue& q = sq_[qid];
@@ -105,7 +105,8 @@ void PcieNvmeDevice::processSq(uint16_t qid) {
     //     b. fetch the command: dmaFromHost(address, &e, sizeof e). Entry k sits at base + k * 64 (sizeof(SqEntry))
     //     c. advance sq.head by one, wrapping at sq.size
     //     d. (given) execute it and post its completion
-    while (sq.head < sq.tail) {
+    while (sq.head != sq.tail) {
+        // the head has not caught up to the tail and there is still nvme commands that the ssd hasn't done yet that the host requested
         SqEntry e{};
         uint32_t dw0 = 0;
         Queue& cq = cq_[sq.cqid];
@@ -113,6 +114,11 @@ void PcieNvmeDevice::processSq(uint16_t qid) {
         if((cq.tail + 1) % cq.size == cq.head){
             return;
         }
+        // copy a 64-byte nvme command from the host's memory into the SSD
+        dmaFromHost(sq.base + uint64_t(sq.head) * sizeof(SqEntry), &e, sizeof e);
+        // increment the head by one because the current nvme command has been fetched and put into the SSD
+        sq.head = uint16_t((sq.head + 1) % sq.size);
+        // process the command
         const uint16_t status = qid == 0 ? executeAdmin(e, dw0) : executeIo(e);
         postCompletion(sq.cqid, CqEntry{dw0, 0, sq.head, qid, e.cid, status});
     }
@@ -127,8 +133,21 @@ void PcieNvmeDevice::postCompletion(uint16_t cqid, CqEntry cqe) {
     //   b. DMA it to host memory at base + tail * 16 (sizeof(CqEntry))       (given below)
     //   c. advance cq.tail, wrapping at cq.size; if it wrapped to 0, flip cq.phase
     //   d. if interrupts are enabled (cq.ien): count one on irq_[cq.vector] and call onInterrupt(cq.vector) if it's set
+
+    // stamp the phase bit (bit 0) to differentiate this new entry from the previous
+    cqe.status = uint16_t((cqe.status & ~1u) | (cq.phase ? 1u : 0u));
+    // copy the completion into the host's completion queue at slot tail
     dmaToHost(cq.base + uint64_t(cq.tail) * sizeof(CqEntry), &cqe, sizeof cqe);
+
+    // move tail to the next slot, wrapping to 0 at the end of the ring
     cq.tail = uint16_t((cq.tail + 1) % cq.size);
+    // wrapped around: flip the phase for the next lap
+    if (cq.tail == 0) cq.phase = !cq.phase;
+    // interrupt the host so it knows a completion is waiting
+    if (cq.ien) {
+        ++irq_[cq.vector];
+        if (onInterrupt) onInterrupt(cq.vector);
+    }
 }
 
 // Address of the i-th 4 KB page of a command's data (PRP rules, NVMe 1.4 section 4.3, page-aligned case)
@@ -136,6 +155,30 @@ uint64_t PcieNvmeDevice::prpPage(const SqEntry& e, uint32_t i, uint32_t pages) c
     // TODO P4: where is page i of this command's data? (PRP = Physical Region Page)
     //   The host's buffer pages don't have to be next to each other, so the command says where each one is:
     //   - page 0 is always at PRP1
+    if(pages == 1){
+       // e.prp1 = address of first page;
+       return e.prp1;
+    }
+
+    if(pages == 2){
+        // e.prp1 = address of first page;
+        // e.prp2 = address of second page;
+        if(i == 0){
+            return e.prp1;
+        }
+        return e.prp2;
+    }
+
+    if(pages >= 2){
+        // e.prp1 = address of first page;
+        // e.prp2 = list of 8 byte page addresses
+        if(i == 0){
+            return e.prp1;
+        }
+        uint64_t entry = 0;
+        host_.read(e.prp2 + uint64_t(i - 1) * 8, &entry, 8);
+        return entry;
+    }
     //   - if the command has exactly 2 pages, PRP2 is the address of page 1
     //   - if it has more than 2, PRP2 points at a LIST of 8-byte page addresses in host memory:
     //       list entry 0 = page 1, entry 1 = page 2, ...  -> page i is list entry i - 1, at prp2 + (i - 1) * 8
@@ -200,8 +243,8 @@ uint16_t PcieNvmeDevice::executeAdmin(const SqEntry& e, uint32_t& dw0) {
         // data units: thousands of 512-byte units, rounded UP
         // TODO P5: the spec reports data in "data units": thousands of 512-byte units, ROUNDED UP
         //   (1 unit = 512,000 bytes; any partial thousand counts as a whole one). Same rounding trick as I3.
-        const uint64_t unitsRead = bytesRead_ / 512 / 1000;
-        const uint64_t unitsWritten = bytesWritten_ / 512 / 1000;
+        const uint64_t unitsRead = (bytesRead_ / 512 + 999) / 1000;
+        const uint64_t unitsWritten = (bytesWritten_ / 512 + 999) / 1000;
         std::memcpy(log + 32, &unitsRead, 8);
         std::memcpy(log + 48, &unitsWritten, 8);
         std::memcpy(log + 64, &hostReadCmds_, 8);
