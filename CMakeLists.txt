@@ -19,6 +19,7 @@ add_library(ftl_core STATIC
   core/nvme.cpp
   core/workload.cpp
   core/pcie.cpp
+  core/driver.cpp
 )
 target_include_directories(ftl_core PUBLIC core)
 if(MSVC)
@@ -36,6 +37,9 @@ target_link_libraries(ftl_cli PRIVATE ftl_core)
 # Experiments: prints the results table for the README
 add_executable(ftl_experiments cli/experiments.cpp)
 target_link_libraries(ftl_experiments PRIVATE ftl_core)
+
+add_executable(ftl_compare cli/compare.cpp)
+target_link_libraries(ftl_compare PRIVATE ftl_core)
 
 # ---------------------------------------------------------------------------
 # GUI: GLFW + Dear ImGui + ImPlot, fetched automatically

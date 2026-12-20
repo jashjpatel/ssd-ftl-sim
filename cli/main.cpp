@@ -6,6 +6,7 @@
 #include "ftl.hpp"
 #include "nvme.hpp"
 #include "pcie.hpp"
+#include "driver.hpp"
 #include "workload.hpp"
 
 static int failures = 0;
@@ -1021,6 +1022,129 @@ static void tcP9_dsm_trim() {
     CHECK(out == std::vector<uint8_t>(4096, 0));
 }
 
+// ---------------------------------------------------------------------------
+// Step 5: the host driver. Everything goes through NvmeDriver's public API, like an OS would.
+// ---------------------------------------------------------------------------
+struct Machine {
+    Ftl ftl;
+    HostMemory mem{16u << 20};
+    PcieNvmeDevice dev;
+    NvmeDriver drv;
+    explicit Machine(NvmeDriver::Options o = {}) : ftl(pcieConfig()), dev(ftl, mem), drv(dev, mem, o) {}
+};
+static std::vector<uint8_t> pattern(uint32_t blocks, uint32_t seed) {   // a different byte pattern per block
+    std::vector<uint8_t> v(size_t(blocks) * 4096);
+    for (size_t i = 0; i < v.size(); ++i) v[i] = uint8_t((i / 4096) * 31 + seed * 7 + (i % 251));
+    return v;
+}
+
+static void tcD1_init() {
+    std::printf("TC-D1: init: reset, admin queues, enable, Identify, create I/O queues\n");
+    Machine m;
+    CHECK(!m.drv.ready());
+    CHECK(m.drv.init());
+    CHECK(m.drv.ready());
+    CHECK((m.dev.mmioRead(NvmeReg::CSTS) & 1) == 1);
+    CHECK(m.drv.capacityBlocks() == m.ftl.logicalPages());   // learned from Identify Namespace
+    CHECK(m.drv.blockBytes() == 4096);
+    CHECK(m.drv.maxBlocksPerCommand() == 32);                // MDTS = 5 -> 2^5 pages
+    CHECK(m.drv.model() == "Jash FTL Sim QLC NVMe SSD");     // trailing spaces trimmed
+    CHECK(m.dev.interrupts(0) == 6);                         // admin: 2 Identify + 2 queue pairs x (Create CQ + Create SQ)
+}
+
+static void tcD2_round_trip() {
+    std::printf("TC-D2: write one block, read it back\n");
+    Machine m;
+    CHECK(m.drv.init());
+    const std::vector<uint8_t> in = pattern(1, 3);
+    std::vector<uint8_t> out(4096, 0xEE);
+    CHECK(m.drv.write(7, 1, in.data()) == 0);
+    CHECK(m.drv.read(7, 1, out.data()) == 0);
+    CHECK(out == in);
+    CHECK(m.ftl.stats.hostWrites == 1);
+}
+
+static void tcD3_split_at_mdts() {
+    std::printf("TC-D3: a 300-block write is split into MDTS-sized commands\n");
+    Machine m;
+    CHECK(m.drv.init());
+    const std::vector<uint8_t> in = pattern(300, 5);
+    std::vector<uint8_t> out(in.size(), 0);
+    CHECK(m.drv.write(0, 300, in.data()) == 0);
+    CHECK(m.dev.hostWriteCommands() == 10);                   // 9 x 32 blocks + 1 x 12
+    CHECK(m.ftl.stats.hostWrites == 300);
+    CHECK(m.drv.read(0, 300, out.data()) == 0);
+    CHECK(out == in);
+}
+
+static void tcD4_queue_per_core() {
+    std::printf("TC-D4: each core has its own queue pair and MSI-X vector\n");
+    Machine m;
+    CHECK(m.drv.init());
+    const std::vector<uint8_t> a = pattern(4, 1), b = pattern(4, 2);
+    std::vector<uint8_t> out(a.size());
+    CHECK(m.drv.write(0, 4, a.data(), 0) == 0);               // core 0 -> queue 1 -> vector 1
+    CHECK(m.drv.write(4, 4, b.data(), 1) == 0);               // core 1 -> queue 2 -> vector 2
+    CHECK(m.dev.interrupts(1) == 1 && m.dev.interrupts(2) == 1);
+    CHECK(m.drv.read(4, 4, out.data(), 0) == 0 && out == b);  // any core can read any block
+    CHECK(m.drv.interruptsHandled() == m.dev.interrupts(0) + m.dev.interrupts(1) + m.dev.interrupts(2));
+}
+
+static void tcD5_phase_wrap() {
+    std::printf("TC-D5: many commands through a 4-entry queue (rings wrap, phase flips)\n");
+    NvmeDriver::Options o; o.ioQueues = 1; o.queueDepth = 4;
+    Machine m(o);
+    CHECK(m.drv.init());
+    int errors = 0;
+    for (uint32_t i = 0; i < 50; ++i) {
+        const std::vector<uint8_t> in = pattern(1, i);
+        std::vector<uint8_t> out(4096);
+        if (m.drv.write(i, 1, in.data()) != 0) ++errors;
+        if (m.drv.read(i, 1, out.data()) != 0 || out != in) ++errors;
+    }
+    CHECK(errors == 0);
+    CHECK(m.drv.commandsSent() == 100 + 4);                   // 100 I/O + 2 Identify + Create CQ + Create SQ
+}
+
+static void tcD6_trim() {
+    std::printf("TC-D6: trim, then the blocks read as zeros\n");
+    Machine m;
+    CHECK(m.drv.init());
+    const std::vector<uint8_t> in = pattern(8, 9);
+    std::vector<uint8_t> out(in.size(), 0xFF);
+    CHECK(m.drv.write(16, 8, in.data()) == 0);
+    CHECK(m.drv.trim(16, 8) == 0);
+    CHECK(m.ftl.ppnOf(20) == -1);
+    CHECK(m.drv.read(16, 8, out.data()) == 0);
+    CHECK(out == std::vector<uint8_t>(in.size(), 0));
+}
+
+static void tcD7_errors() {
+    std::printf("TC-D7: errors come back as status codes, never crashes\n");
+    Machine m;
+    std::vector<uint8_t> buf(4096, 1);
+    CHECK(m.drv.write(0, 1, buf.data()) == NvmeDriver::kNotReady);   // not initialized yet
+    CHECK(m.drv.init());
+    const uint16_t st = m.drv.write(m.drv.capacityBlocks(), 1, buf.data());
+    CHECK((st & 0xFF) == NvmeStatus::LbaOutOfRange && (st >> 8) == 0);
+    CHECK(m.ftl.stats.hostWrites == 0);
+    CHECK(m.drv.write(0, 1, buf.data(), 7) == 0);             // core 7 wraps onto an existing queue
+}
+
+static void tcD8_shutdown_and_reinit() {
+    std::printf("TC-D8: shutdown, then a fresh init keeps the data\n");
+    Machine m;
+    CHECK(m.drv.init());
+    const std::vector<uint8_t> in = pattern(2, 4);
+    std::vector<uint8_t> out(in.size(), 0);
+    CHECK(m.drv.write(30, 2, in.data()) == 0);
+    CHECK(m.drv.shutdown());
+    CHECK(((m.dev.mmioRead(NvmeReg::CSTS) >> 2) & 3) == 2);  // SHST: shutdown complete
+    CHECK(m.drv.init());                                      // like rebooting the PC
+    CHECK(m.drv.read(30, 2, out.data()) == 0);
+    CHECK(out == in);
+}
+
 static void run(void (*test)()) {
     try { test(); }
     catch (const std::exception& e) { std::printf("  FAIL: exception: %s\n", e.what()); ++failures; }
@@ -1075,6 +1199,14 @@ int main() {
     run(tcP7_smart_log);
     run(tcP8_errors);
     run(tcP9_dsm_trim);
+    run(tcD1_init);
+    run(tcD2_round_trip);
+    run(tcD3_split_at_mdts);
+    run(tcD4_queue_per_core);
+    run(tcD5_phase_wrap);
+    run(tcD6_trim);
+    run(tcD7_errors);
+    run(tcD8_shutdown_and_reinit);
     std::printf(failures ? "\n%d CHECK(s) FAILED\n" : "\nAll checks passed\n", failures);
     return failures ? 1 : 0;
 }
